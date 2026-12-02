@@ -233,6 +233,9 @@ static void get_version(void)
 		}
 	}
 #endif
+	for (const char *x = " SLOTS1"; (*x != '\0') && (n < DESCRIPTION_MAX); x++) {
+		p[1 + n++] = (uint8_t)*x;	// both slots can go up (6.6)
+	}
 	mmdvm_send(MMDVM_GET_VERSION, p, (uint8_t)(1 + n));
 }
 
@@ -491,6 +494,14 @@ bool mmdvm_frame(const uint8_t *frame, uint16_t len, uint32_t now_ms)
 	case MMDVM_ACK:
 	case MMDVM_NAK:
 		break;		// dropped silently, never answered (spec 2.12)
+	case MMDVM_RFOUNDRY_SLOTS:
+		if ((plen != 1) || ((p[0] & (uint8_t)~MMDVM_SLOTS_BOTH) != 0)) {
+			nak(command, MMDVM_NAK_INVALID);
+		} else {
+			hotspot_set_both_slots((p[0] & MMDVM_SLOTS_BOTH) != 0);
+			ack(command);
+		}
+		break;
 	case MMDVM_RFOUNDRY_SFR_DEBUG:
 		if ((EXT != NULL) && (EXT->vendor != NULL)) {
 			uint8_t r = EXT->vendor(command, p, plen);

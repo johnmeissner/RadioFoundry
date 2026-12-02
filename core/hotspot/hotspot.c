@@ -75,15 +75,22 @@ static DMR_DATA_BUFFER queued_event_t events[EVENT_QUEUE];
 static volatile uint8_t ev_in, ev_out;
 static volatile bool rx_overflow;
 
-// RF -> host
-static hotspotUplink_t up;
+// RF -> host, one uplink per slot: ul[1] is slot 2, and every burst while only one slot goes up (the MMDVM simplex
+// default, DMR_DATA2 only); ul[0] is slot 1, used only after the host asked for both slots (MMDVM_RFOUNDRY_SLOTS,
+// docs/spec/mmdvm-protocol.md 6.6)
+typedef struct {
+	hotspotUplink_t up;
+	uint8_t sf_frag[4][4];		// the embedded signaling of B-E for the superframe going up
+	uint8_t alias_lc[LC_LEN];	// an embedded LC heard that isn't the call's (talker alias, GPS): sent next
+	bool alias_pending;
+} uplink_slot_t;
+static uplink_slot_t ul[2];
+static uplink_slot_t *cur = &ul[1];	// the slot whose bursts are being built (SFR: always ul[1])
+static bool both_slots;
 static uint32_t last_rx_ms;
 static uint32_t poll_ms;		// the time of the last hotspot_poll()
 static bool heard_any;
 static bool uplink_on = true;		// false in the POCSAG state: heard, not passed up
-static uint8_t sf_frag[4][4];		// the embedded signaling of B-E for the superframe going up
-static uint8_t alias_lc[LC_LEN];	// an embedded LC heard that isn't the call's (talker alias, GPS): sent next
-static bool alias_pending;
 
 static hotspot_view_t view;
 static hotspot_stats_t stats;
@@ -167,7 +174,7 @@ static void voice_to_frame(const uint8_t *voice, uint8_t index, uint8_t *frame)
 
 		middle[0] = (uint8_t)(emb >> 8);
 		if (index <= 4) {
-			memcpy(middle + 1, sf_frag[index - 1], 4);
+			memcpy(middle + 1, cur->sf_frag[index - 1], 4);
 		}
 		middle[5] = (uint8_t)emb;
 	}
@@ -186,10 +193,10 @@ static void voice_to_frame(const uint8_t *voice, uint8_t index, uint8_t *frame)
 // the call's LC
 static void superframe_start(const uint8_t *call_lc)
 {
-	const uint8_t *lc = alias_pending ? alias_lc : call_lc;
+	const uint8_t *lc = cur->alias_pending ? cur->alias_lc : call_lc;
 
-	dmr_emb_lc_encode(lc, sf_frag);
-	alias_pending = false;
+	dmr_emb_lc_encode(lc, cur->sf_frag);
+	cur->alias_pending = false;
 }
 
 // The RSSI bytes after an uplink burst: 00, then the AT1846S raw scale the host converts back to dBm (raw - 151 at
@@ -231,15 +238,42 @@ static void send_frame_cmd(uint8_t command, uint8_t control, const uint8_t *fram
 	stats.rf_frames_up++;
 }
 
+static uplink_slot_t *slot_for(int8_t ts)
+{
+	return (both_slots && (ts == 1)) ? &ul[0] : &ul[1];
+}
+
+static bool slot_one(void)
+{
+	return cur == &ul[0];
+}
+
+static bool any_call_open(void)
+{
+	return hotspotUplinkCallOpen(&ul[0].up) || hotspotUplinkCallOpen(&ul[1].up);
+}
+
 static void send_frame(uint8_t control, const uint8_t *frame, int16_t rssi_dbm, bool heard)
 {
-	send_frame_cmd(MMDVM_DMR_DATA2, control, frame, rssi_dbm, heard);
+	send_frame_cmd(slot_one() ? MMDVM_DMR_DATA1 : MMDVM_DMR_DATA2, control, frame, rssi_dbm, heard);
 }
 
 static void send_lost(void)
 {
-	send_up(MMDVM_DMR_LOST2, NULL, 0);
+	send_up(slot_one() ? MMDVM_DMR_LOST1 : MMDVM_DMR_LOST2, NULL, 0);
 	stats.rf_lost++;
+}
+
+// Every call open for the host ends (a retune, the uplink switched off or taken over)
+static void send_lost_all(void)
+{
+	for (uint8_t i = 0; i < 2; i++) {
+		if (hotspotUplinkCallOpen(&ul[i].up)) {
+			cur = &ul[i];
+			send_lost();
+		}
+	}
+	cur = &ul[1];
 }
 
 static void send_lc_frame_cmd(uint8_t command, uint8_t data_type, const uint8_t *lc, int16_t rssi_dbm, bool heard)
@@ -259,7 +293,7 @@ static void send_lc_frame_cmd(uint8_t command, uint8_t data_type, const uint8_t 
 
 static void send_lc_frame(uint8_t data_type, const uint8_t *lc, int16_t rssi_dbm, bool heard)
 {
-	send_lc_frame_cmd(MMDVM_DMR_DATA2, data_type, lc, rssi_dbm, heard);
+	send_lc_frame_cmd(slot_one() ? MMDVM_DMR_DATA1 : MMDVM_DMR_DATA2, data_type, lc, rssi_dbm, heard);
 }
 
 static void send_voice_cmd(uint8_t command, const uint8_t *voice, uint8_t index, const uint8_t *call_lc,
@@ -276,7 +310,8 @@ static void send_voice_cmd(uint8_t command, const uint8_t *voice, uint8_t index,
 
 static void send_voice(const uint8_t *voice, uint8_t index, int16_t rssi_dbm, bool heard)
 {
-	send_voice_cmd(MMDVM_DMR_DATA2, voice, index, hotspotUplinkLc(&up), rssi_dbm, heard);
+	send_voice_cmd(slot_one() ? MMDVM_DMR_DATA1 : MMDVM_DMR_DATA2, voice, index, hotspotUplinkLc(&cur->up), rssi_dbm,
+		       heard);
 }
 
 // The SFR mode (alt, not a split role, which has no inbound slot to protect) repeats right now. Read from the state
@@ -360,6 +395,7 @@ void hotspot_frame_voice(const uint8_t *frame, uint8_t *voice)
 void hotspot_up_voice(uint8_t command, const uint8_t *ambe, uint8_t index, const uint8_t *call_lc, int16_t rssi_dbm)
 {
 	last_rx_ms = poll_ms;
+	cur = &ul[1];
 	send_voice_cmd(command, ambe, index, call_lc, rssi_dbm, rssi_dbm != 0);
 }
 
@@ -420,10 +456,11 @@ static void reset_tx(void)
 static void reset_uplink(void)
 {
 	ev_out = ev_in;
-	hotspotUplinkReset(&up);
+	memset(ul, 0, sizeof(ul));
+	hotspotUplinkReset(&ul[0].up);
+	hotspotUplinkReset(&ul[1].up);
+	cur = &ul[1];
 	heard_any = false;
-	alias_pending = false;
-	memset(sf_frag, 0, sizeof(sf_frag));
 }
 
 static void reset_all(void)
@@ -440,9 +477,7 @@ void hotspot_alt_takeover(void)
 	if (tx_state != TX_IDLE) {
 		modem->tx_abort();
 	}
-	if (hotspotUplinkCallOpen(&up)) {
-		send_lost();
-	}
+	send_lost_all();
 	reset_all();
 }
 
@@ -520,6 +555,7 @@ void hotspot_stop(void)
 {
 	enter_tried = false;	// a new session tries at once
 	uplink_on = true;
+	both_slots = false;	// a new session starts with the standard uplink
 	if (!running) {
 		return;
 	}
@@ -582,9 +618,7 @@ bool hotspot_set_freq(uint32_t rx, uint32_t tx, uint8_t level)
 		reset_tx();
 		// The call being heard ends here for the host (it has no RF watchdog), before the ACK; what was heard on
 		// the old frequency and is still queued never goes up after it (docs/spec/mmdvm-protocol.md 2.7)
-		if (hotspotUplinkCallOpen(&up)) {
-			send_lost();
-		}
+		send_lost_all();
 		reset_uplink();
 		if (!radio->set_freq(rx, tx)) {
 			return false;
@@ -768,13 +802,34 @@ void hotspot_set_uplink(bool on)
 	if (on == uplink_on) {
 		return;
 	}
-	if (!on && running && hotspotUplinkCallOpen(&up)) {
-		send_lost();
+	if (!on && running) {
+		send_lost_all();
 	}
 	uplink_on = on;
 	if (running) {
 		reset_uplink();
 	}
+}
+
+void hotspot_set_both_slots(bool on)
+{
+	if (on == both_slots) {
+		return;
+	}
+	// A call open on one layout ends; the next burst starts it again on the other
+	if (running) {
+		send_lost_all();
+	}
+	both_slots = on;
+	memset(ul, 0, sizeof(ul));
+	hotspotUplinkReset(&ul[0].up);
+	hotspotUplinkReset(&ul[1].up);
+	cur = &ul[1];
+}
+
+bool hotspot_both_slots(void)
+{
+	return both_slots;
 }
 
 bool hotspot_cwid(const uint8_t *callsign, uint8_t len)
@@ -956,20 +1011,11 @@ static bool is_data_with_crc(uint8_t kind)
 	       (kind == DMR_BURST_DATA_HEADER);
 }
 
-static void rf_burst(const dmr_burst_t *b, uint32_t now_ms)
+// One burst for the uplink of its slot (cur)
+static void rf_burst_slot(const dmr_burst_t *b, uint32_t now_ms)
 {
 	hotspotUplinkBurst_t u;
 	uint8_t fill = 0;
-
-	if (tx_state != TX_IDLE) {
-		return;		// simplex: what the chip reports while we send is our own echo or garbage (dmr-modem.md 6.5)
-	}
-	stats.rf_bursts++;
-	last_rx_ms = now_ms;
-	heard_any = true;
-	if (!uplink_on) {
-		return;		// POCSAG state: carrier detect only
-	}
 
 	memset(&u, 0, sizeof(u));
 	u.ms = now_ms;
@@ -987,8 +1033,8 @@ static void rf_burst(const dmr_burst_t *b, uint32_t now_ms)
 			uint8_t flco = b->lc[0] & 0x3F;
 
 			if ((flco >= DMR_FLCO_TA_HEADER) && (flco <= DMR_FLCO_GPS)) {
-				memcpy(alias_lc, b->lc, LC_LEN);
-				alias_pending = true;
+				memcpy(cur->alias_lc, b->lc, LC_LEN);
+				cur->alias_pending = true;
 			}
 		}
 		break;
@@ -1008,7 +1054,7 @@ static void rf_burst(const dmr_burst_t *b, uint32_t now_ms)
 		if (is_data_with_crc(b->kind) && !b->crc_ok) {
 			return;
 		}
-		if (hotspotUplinkData(&up, b->kind, now_ms) && (b->len <= DMR_BURST_PAYLOAD_MAX)) {
+		if (hotspotUplinkData(&cur->up, b->kind, now_ms) && (b->len <= DMR_BURST_PAYLOAD_MAX)) {
 			dmrBurst_t d;
 			uint8_t frame[MMDVM_DMR_FRAME_LEN];
 
@@ -1024,18 +1070,18 @@ static void rf_burst(const dmr_burst_t *b, uint32_t now_ms)
 		return;
 	}
 
-	uint8_t actions = hotspotUplinkBurst(&up, &u, &fill);
-	const uint8_t *lc = hotspotUplinkLc(&up);
+	uint8_t actions = hotspotUplinkBurst(&cur->up, &u, &fill);
+	const uint8_t *lc = hotspotUplinkLc(&cur->up);
 
 	if (actions & HOTSPOT_UP_LOST) {
 		send_lost();
-		alias_pending = false;
+		cur->alias_pending = false;
 	}
 	if (actions & HOTSPOT_UP_HEADER) {
 		// A header heard is sent as heard (with its RSSI); one made from the embedded LC (late entry) is ours
 		send_lc_frame(DMR_TYPE_VOICE_LC_HEADER, lc, b->rssi_dbm, b->kind == DMR_BURST_VOICE_LC_HEADER);
 		note_call(lc, false);
-		dmr_emb_lc_encode(lc, sf_frag);
+		dmr_emb_lc_encode(lc, cur->sf_frag);
 	}
 	if (actions & HOTSPOT_UP_FILL) {
 		// The missed positions, stepping modulo 6 across a superframe boundary (E heard, F and A missed, then B)
@@ -1048,8 +1094,28 @@ static void rf_burst(const dmr_burst_t *b, uint32_t now_ms)
 	}
 	if (actions & HOTSPOT_UP_TERMINATOR) {
 		send_lc_frame(DMR_TYPE_TERMINATOR_LC, lc, b->rssi_dbm, true);
-		alias_pending = false;
+		cur->alias_pending = false;
 	}
+}
+
+static void rf_burst(const dmr_burst_t *b, int8_t ts, uint32_t now_ms)
+{
+	if (tx_state != TX_IDLE) {
+		return;		// simplex: what the chip reports while we send is our own echo or garbage (dmr-modem.md 6.5)
+	}
+	stats.rf_bursts++;
+	last_rx_ms = now_ms;
+	heard_any = true;
+	if (!uplink_on) {
+		return;		// POCSAG state: carrier detect only
+	}
+	// The slot the modem gave the burst (its event's when the burst has none); unknown counts as slot 2
+	if (b->ts != 0) {
+		ts = b->ts;
+	}
+	cur = slot_for(ts);
+	rf_burst_slot(b, now_ms);
+	cur = &ul[1];
 }
 
 static void handle_event(const queued_event_t *e, uint32_t now_ms)
@@ -1067,7 +1133,7 @@ static void handle_event(const queued_event_t *e, uint32_t now_ms)
 	switch (e->kind) {
 	case DMR_EV_BURST_RX:
 		if (e->has_burst) {
-			rf_burst(&e->burst, now_ms);
+			rf_burst(&e->burst, e->ts, now_ms);
 		}
 		break;
 	case DMR_EV_TX_DONE:
@@ -1132,12 +1198,16 @@ void hotspot_poll(uint32_t now_ms)
 	}
 
 	feed(now_ms);
-	hotspotDataTick(now_ms, (tx_state == TX_IDLE) && (ring_count == 0) && !hotspotUplinkCallOpen(&up));
+	hotspotDataTick(now_ms, (tx_state == TX_IDLE) && (ring_count == 0) && !any_call_open());
 	feed(now_ms);	// a data list hotspotDataTick just started
 
-	if (hotspotUplinkLost(&up, now_ms)) {
-		send_lost();
+	for (uint8_t i = 0; i < 2; i++) {
+		cur = &ul[i];
+		if (hotspotUplinkLost(&cur->up, now_ms)) {
+			send_lost();
+		}
 	}
+	cur = &ul[1];
 
 	view.transmitting = hotspot_transmitting();
 	view.receiving = hotspot_carrier();
@@ -1172,7 +1242,7 @@ bool hotspot_carrier(void)
 	if (!running || hotspot_transmitting()) {
 		return false;
 	}
-	if (hotspotUplinkCallOpen(&up) || (heard_any && ((poll_ms - last_rx_ms) < CARRIER_HOLD_MS))) {
+	if (any_call_open() || (heard_any && ((poll_ms - last_rx_ms) < CARRIER_HOLD_MS))) {
 		return true;
 	}
 	return (radio->carrier != NULL) && radio->carrier();

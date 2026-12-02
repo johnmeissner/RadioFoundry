@@ -452,7 +452,8 @@ static void test_version_status(void)
 	CHECK(v != NULL);
 	if (v != NULL) {
 		CHECK(v[3] == 1);
-		CHECK(v[1] == 4 + strlen(io.description) + SPLIT_SUFFIX_LEN);
+		CHECK(v[1] == 4 + strlen(io.description) + SPLIT_SUFFIX_LEN + 7);
+		CHECK(memcmp(v + 4 + v[1] - 4 - 7, " SLOTS1", 7) == 0);	// last (spec 6.6)
 		CHECK(memcmp(v + 4, "RadioFoundry Test 0123abcd", strlen(io.description)) == 0);
 	}
 	const uint8_t *s = status();
@@ -794,9 +795,14 @@ static void test_abort(void)
 
 // ---- RF -> host ----
 
+static int8_t rf_ts = 2;	// the slot the modem gives the next bursts
+
 static void rf(const dmr_burst_t *b)
 {
-	dmr_event_t ev = { .kind = DMR_EV_BURST_RX, .ts = 2, .burst = b };
+	dmr_burst_t t = *b;
+	dmr_event_t ev = { .kind = DMR_EV_BURST_RX, .ts = rf_ts, .burst = &t };
+
+	t.ts = rf_ts;
 
 	hotspot_modem_event(&ev, NULL);
 	now += 60;
@@ -1036,6 +1042,109 @@ static int check_uplink_emb(int from, uint8_t cc, uint8_t lcs[][9], int max)
 }
 
 // A-3: B-F carry a correct EMB and the call's embedded LC; a talker alias block heard goes up in the next superframe
+// Frames for one command among the output
+static int frames_of(uint8_t cmd, const uint8_t **f, int max)
+{
+	int n = 0;
+
+	for (int i = 0; i < out_count && n < max; i++) {
+		if (out[i].b[2] == cmd) {
+			f[n++] = out[i].b;
+		}
+	}
+	return n;
+}
+
+// 6.6: both slots up. Off by default (slot 1 goes up as DMR_DATA2, as a standard modem's single slot); on, two calls
+// heard at once, interleaved as on air, go up as two streams; a session end turns it off
+static void test_uplink_both_slots(void)
+{
+	const uint8_t *f[32];
+	uint8_t on = MMDVM_SLOTS_BOTH, bad[2] = { 0x02, 0 };
+
+	reset_world();
+	configure(2);
+	set_freq(438800000, 438800000, 255);
+	CHECK(!hotspot_both_slots());
+	host(MMDVM_RFOUNDRY_SLOTS, bad, 1);
+	CHECK(nak_for(MMDVM_RFOUNDRY_SLOTS, 4));
+	host(MMDVM_RFOUNDRY_SLOTS, bad, 2);
+	CHECK(nak_for(MMDVM_RFOUNDRY_SLOTS, 4));
+	CHECK(!hotspot_both_slots());
+
+	// Off: a slot 1 call goes up on slot 2
+	out_count = 0;
+	rf_ts = 1;
+	rf_lc(DMR_BURST_VOICE_LC_HEADER, LC1);
+	rf_voice(0, 1, NULL);
+	rf_lc(DMR_BURST_TERMINATOR_LC, LC1);
+	CHECK(count_out(MMDVM_DMR_DATA1) == 0 && count_out(MMDVM_DMR_DATA2) == 3);
+
+	host(MMDVM_RFOUNDRY_SLOTS, &on, 1);
+	CHECK(ack_for(MMDVM_RFOUNDRY_SLOTS) && hotspot_both_slots());
+
+	// On: LC1 on slot 1 and LC2 on slot 2 at the same time
+	out_count = 0;
+	rf_ts = 1;
+	rf_lc(DMR_BURST_VOICE_LC_HEADER, LC1);
+	rf_ts = 2;
+	rf_lc(DMR_BURST_VOICE_LC_HEADER, LC2);
+	for (int i = 0; i < 6; i++) {
+		rf_ts = 1;
+		rf_voice((uint8_t)i, (uint8_t)i, (i == 5) ? LC1 : NULL);
+		rf_ts = 2;
+		rf_voice((uint8_t)i, (uint8_t)(10 + i), (i == 5) ? LC2 : NULL);
+	}
+	rf_ts = 1;
+	rf_lc(DMR_BURST_TERMINATOR_LC, LC1);
+	int n1 = frames_of(MMDVM_DMR_DATA1, f, 32);
+	CHECK(n1 == 8);
+	if (n1 == 8) {
+		check_lc_frame(f[0], DMR_TYPE_VOICE_LC_HEADER, LC1);
+		for (int i = 0; i < 6; i++) {
+			CHECK(f[1 + i][3] == ((i == 0) ? 0x20 : i) && f[1 + i][4] == (uint8_t)(i * 3));
+		}
+		check_lc_frame(f[7], DMR_TYPE_TERMINATOR_LC, LC1);
+	}
+	// Slot 2 still open: its own LC in the embedded signaling, lost after it stops (no terminator heard)
+	int n2 = frames_of(MMDVM_DMR_DATA2, f, 32);
+	CHECK(n2 == 7);
+	if (n2 == 7) {
+		check_lc_frame(f[0], DMR_TYPE_VOICE_LC_HEADER, LC2);
+		for (int i = 0; i < 6; i++) {
+			CHECK(f[1 + i][4] == (uint8_t)((10 + i) * 3));
+		}
+	}
+	CHECK(status()[5] & MMDVM_STATUS_CD);
+	poll_for(1000);
+	CHECK(count_out(MMDVM_DMR_LOST2) == 1 && count_out(MMDVM_DMR_LOST1) == 0);
+
+	// A slot 1 call that stops: DMR_LOST1
+	out_count = 0;
+	rf_ts = 1;
+	rf_lc(DMR_BURST_VOICE_LC_HEADER, LC2);
+	rf_voice(0, 3, NULL);
+	poll_for(1000);
+	CHECK(count_out(MMDVM_DMR_LOST1) == 1 && count_out(MMDVM_DMR_LOST2) == 0);
+
+	// Data on slot 1 goes up there too
+	out_count = 0;
+	uint8_t csbk[12] = { 0x3D, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	dmr_burst_t b;
+	memset(&b, 0, sizeof(b));
+	b.kind = DMR_BURST_CSBK;
+	b.crc_ok = true;
+	b.len = 12;
+	memcpy(b.payload, csbk, 12);
+	rf(&b);
+	CHECK(count_out(MMDVM_DMR_DATA1) == 1 && count_out(MMDVM_DMR_DATA2) == 0);
+
+	// The session ends (SET_MODE idle doesn't end it; the port closing does): off again
+	mmdvm_end();
+	CHECK(!hotspot_both_slots());
+	rf_ts = 2;
+}
+
 static void test_uplink_emb(void)
 {
 	static const uint8_t TA[9] = { 0x04, 0x00, 0x51, 0x50, 0x55, 0x4C, 0x53, 0x45, 0x00 };	// FLCO 4, "PULSE"
@@ -1506,6 +1615,7 @@ int main(void)
 	test_abort();
 	test_uplink();
 	test_data();
+	test_uplink_both_slots();
 	test_uplink_emb();
 	test_uplink_wrapped_gap();
 	test_uplink_rssi();

@@ -61,6 +61,10 @@
 // Ours: the split duplex extension (docs/spec/split-duplex.md 3), answered by core/hotspot/hotspotSplit.c through its
 // frame hook below when CONFIG_HOTSPOT_SPLIT is built; NAKed with reason 1 (unknown) otherwise, like any command
 #define MMDVM_RFOUNDRY_SPLIT		0xD6
+// Ours: the uplink of both slots (docs/spec/mmdvm-protocol.md 6.6). E0 04 D7 <flags>, bit 0: slot 1 goes up as
+// DMR_DATA1 / DMR_LOST1. Announced by the " SLOTS1" description suffix
+#define MMDVM_RFOUNDRY_SLOTS		0xD7
+#define MMDVM_SLOTS_BOTH		0x01
 
 // NAK reasons
 #define MMDVM_NAK_UNKNOWN	1	// not a command this modem knows

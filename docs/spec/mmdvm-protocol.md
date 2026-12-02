@@ -131,6 +131,7 @@ get NAK 2 / NAK 4).
   whenever the firmware has SFR, on or not, giving the slots and framing it would use: e.g. `... SFR TS1>TS2 TS`.
 - Split duplex capability is announced by the suffix ` SPLIT<version>` (` SPLIT1`), present whenever the firmware
   has the extension, role or not (section 6.5).
+- The both-slots uplink is announced by the suffix ` SLOTS<version>` (` SLOTS1`), always last (section 6.6).
 
 ### 2.4 GET_STATUS (01)
 
@@ -453,7 +454,8 @@ headers, as far as space allows) and then at the network rate, about one frame p
 
 ### 3.6 Simplex (Duplex=0) DMR behavior
 
-- One timeslot on air. The host uses DMR_DATA2 / DMR_LOST2 only (slot 1 space is the constant 10).
+- One timeslot on air. The host uses DMR_DATA2 / DMR_LOST2 only (slot 1 space is the constant 10). What is heard on
+  either slot goes up as DMR_DATA2, one call at a time, unless the host asked for both slots (6.6).
 - TX: MS-sourced framing on air regardless of the sync in the host's frames (a host may put MS sync on simplex
   traffic). The radio builds its own slot type,
   EMB and sync with the configured color code.
@@ -555,8 +557,9 @@ high byte and the AT1846S register 0x1B high byte in the low byte. On the radio'
 
 ## 6. Our extensions (not part of MMDVM)
 
-Both exist only for our single frequency repeater (SFR) in hotspot mode and for its on-air debugging. A standard host
-can't trigger either: SFR turns on only when SET_CONFIG has the simplex flag **clear** and SET_FREQ has **RX = TX**
+0xD5 and the extra status bytes exist only for our single frequency repeater (SFR) in hotspot mode and for its on-air
+debugging; 0xD6 for the split duplex roles (6.5); 0xD7 for a receive-only host that wants both slots (6.6). A
+standard host triggers none of them: SFR turns on only when SET_CONFIG has the simplex flag **clear** and SET_FREQ has **RX = TX**
 (both non-zero), evaluated after each of those commands in either order (gotchas 8.12). A host with `Duplex=0`, and
 Pi-Star, never get there.
 
@@ -623,6 +626,28 @@ only with `CONFIG_HOTSPOT_SPLIT`; a firmware without it NAKs 0xD6 with 1, like a
 only with SET_ROLE 1 (TX half) or 2 (RX half) and ends with SET_ROLE 0, the end of the session (the port closed with
 DTR, the 20 s timeout) or a 10 s lease that any 0xD6 refreshes. In a role the standard commands keep their framing
 and change meaning as a duplex MMDVM board's (`split-duplex.md` 4); no other status bytes are added.
+
+### 6.6 Command 0xD7 (both slots up)
+
+A simplex hotspot receives both slots of a channel (a repeater's output, or two direct mode calls), but standard
+MMDVM simplex has one slot: everything goes up as DMR_DATA2, and a call on one slot ends the other's for the host.
+A receive-only host (a scanner or logger) can ask for both.
+
+| | |
+| --- | --- |
+| Request | `E0 04 D7 <flags>`; bit 0 (01): slot 1 goes up on its own. Other bits reserved, 0 |
+| Reply | ACK `E0 04 70 D7`; NAK 4 for a payload other than 1 byte or a reserved bit set |
+| On | bursts the modem gives slot 1 go up as DMR_DATA1 / DMR_LOST1, slot 2 and slot unknown as DMR_DATA2 / DMR_LOST2. Each slot has its own call: header, late entry, fill, embedded LC, talker alias and data, as 7.5 describes for one |
+| Off | the standard uplink (3.6) |
+| Changing it | calls open for the host end with DMR_LOST; the next burst starts them again |
+| Lasts | until `E0 04 D7 00` or the end of the session (port closed with DTR, the 20 s timeout): every session starts off. Send it again after each handshake |
+| Downlink | unchanged: DMR_DATA1 from the host is still NAKed with 6 in simplex; slot 1 space stays 10 |
+| SFR, split roles | no effect: they have their own slot rules (6.2, 6.5) |
+
+The slot is the one the modem gives the burst. With BS sync and a CACH on air (a repeater) it is the repeater's slot
+number. In direct mode with TS1 / TS2 sync it is the sync's slot. With MS sync and no CACH it is the modem's own slot
+phase: the two calls stay apart, but which is called slot 1 is arbitrary. A firmware without the extension NAKs 0xD7
+with 1; send it only to a modem announcing ` SLOTS1`.
 
 ## 7. Conformance checklist and test list
 
@@ -745,3 +770,8 @@ Tests with a bench board or the host test's uplink stream recorder (`tests/host/
 | X-7 | SFR on, inbound TS1 | uplink as DMR_DATA1 / DMR_LOST1; DMR_LOST1 300 ms after a call without terminator |
 | X-8 | SFR on, DMR_ABORT `E0 04 1E 02` during a network stream | ACK, queued outbound bursts dropped |
 | X-9 | A host with Duplex=0, full session with SFR firmware | never sees a status longer than 14 bytes, never gets NAK 6 |
+| X-10 | GET_VERSION | description ends with ` SLOTS1` |
+| X-11 | `E0 04 D7 02`, `E0 05 D7 01 00` | `E0 05 7F D7 04` each; still off |
+| X-12 | without 0xD7: a call on slot 1 | DMR_DATA2 only |
+| X-13 | `E0 04 D7 01`, then calls on slot 1 and slot 2 at the same time | ACK; each call complete on its own command (18 / 1A), 41 ... 20-05 ... 42; DMR_LOST1 or DMR_LOST2 for the one that stops without a terminator |
+| X-14 | X-13, then the session ends and a new one starts | slot 1 goes up as DMR_DATA2 again |

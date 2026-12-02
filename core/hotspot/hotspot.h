@@ -89,6 +89,10 @@ bool hotspot_set_freq(uint32_t rx_hz, uint32_t tx_hz, uint8_t rf_level);
 void hotspot_net_idle(void);
 // Pass what is heard up to the host (true), or keep receiving without passing it up (false: POCSAG state)
 void hotspot_set_uplink(bool on);
+// Both slots up (MMDVM_RFOUNDRY_SLOTS): slot 1 as DMR_DATA1 / DMR_LOST1, slot 2 and unknown as DMR_DATA2 / DMR_LOST2.
+// Off (the standard simplex uplink, everything as slot 2) at every session start
+void hotspot_set_both_slots(bool on);
+bool hotspot_both_slots(void);
 // SEND_CWID accepted (the caller checked the state and ACKed): hand it to the radio's cw_id. True if it is sent
 bool hotspot_cwid(const uint8_t *callsign, uint8_t len);
 

@@ -805,7 +805,7 @@ static void test_normal(void)
 	reset_world(&ssim_modem);
 	host(MMDVM_GET_VERSION, NULL, 0);
 	const uint8_t *v = last_out(MMDVM_GET_VERSION);
-	CHECK(v != NULL && v[1] == 4 + strlen(io.description) + 7);
+	CHECK(v != NULL && v[1] == 4 + strlen(io.description) + 7 + 7);	// " SPLIT1 SLOTS1"
 	CHECK(memcmp(v + 4 + strlen(io.description), " SPLIT1", 7) == 0);
 	CHECK(split_cmd(SPLIT_SUB_INFO, NULL, 0) == 0);
 	const uint8_t *r = split_reply(SPLIT_SUB_INFO);
@@ -831,8 +831,8 @@ static void test_normal(void)
 	host(MMDVM_DMR_START, (const uint8_t[]){ 1 }, 1);
 	host(MMDVM_DMR_SHORTLC, (const uint8_t[]){ 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 9);
 	CHECK(out_count == from);
-	host(0xD7, NULL, 0);
-	CHECK(nak_of(0xD7, from) == MMDVM_NAK_UNKNOWN);
+	host(0xDF, NULL, 0);	// a command of ours that doesn't exist (0xD7 is the both-slots uplink)
+	CHECK(nak_of(0xDF, from) == MMDVM_NAK_UNKNOWN);
 	// TIME: token echoed, receive and transmit stamps
 	uint8_t tok[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
 	CHECK(split_cmd(SPLIT_SUB_TIME, tok, 8) == 0);
