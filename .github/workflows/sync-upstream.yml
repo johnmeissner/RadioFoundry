@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Meissner
+#
+# Fork maintenance: merges the upstream RadioFoundry branch into this fork's default branch once a day.
+#   - Up to date: nothing happens.
+#   - Fork has no commits of its own: fast-forward.
+#   - Fork has its own commits: a merge commit, pushed only when the merge is clean.
+#   - Conflict or failed push: nothing is pushed, and an issue labeled "upstream-sync" is opened (or commented on)
+#     with the details (when the repository has issues turned on; otherwise the failed run and GitHub's failure
+#     email are the report). The next clean run closes it.
+#
+# Settings (Settings > Secrets and variables > Actions):
+#   secret   SYNC_TOKEN       a fine-grained PAT for this repository with Contents: read/write and Workflows:
+#                             read/write. Needed only when upstream changes a file in .github/workflows: GitHub
+#                             refuses such a push from the built-in GITHUB_TOKEN. Without it every other sync works.
+#   variable UPSTREAM_REPO    default RadioFoundry/RadioFoundry
+#   variable UPSTREAM_BRANCH  default main
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "23 9 * * *"   # 09:23 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Never run in the upstream repository itself.
+    if: github.repository != 'RadioFoundry/RadioFoundry' && github.repository != 'radiofoundry/radiofoundry'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'RadioFoundry/RadioFoundry' }}
+      UPSTREAM_BRANCH: ${{ vars.UPSTREAM_BRANCH || 'main' }}
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_LABEL: upstream-sync
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          submodules: false
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          branch="$GITHUB_REF_NAME"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          up="upstream/$UPSTREAM_BRANCH"
+          up_sha=$(git rev-parse --short "$up")
+          echo "upstream_sha=$up_sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$up" HEAD; then
+            echo "Already up to date with $UPSTREAM_REPO@$up_sha." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          before=$(git rev-parse HEAD)
+          count=$(git rev-list --count "HEAD..$up")
+          if git merge-base --is-ancestor HEAD "$up"; then
+            git merge --ff-only "$up"
+            how="fast-forward"
+          elif git merge --no-edit -m "Merge upstream $UPSTREAM_REPO@$up_sha into $branch" "$up"; then
+            how="merge commit"
+          else
+            {
+              echo "Merging \`$UPSTREAM_REPO@$up_sha\` ($count new commits) into \`$branch\` conflicts."
+              echo
+              echo "Conflicting files:"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/'
+              echo
+              echo "Resolve locally:"
+              echo
+              echo '```'
+              echo "git remote add upstream https://github.com/$UPSTREAM_REPO.git  # once"
+              echo "git fetch upstream && git checkout $branch && git merge upstream/$UPSTREAM_BRANCH"
+              echo "# fix the conflicts, commit, push"
+              echo '```'
+            } > "$RUNNER_TEMP/problem.md"
+            git merge --abort
+            cat "$RUNNER_TEMP/problem.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          touches_workflows=$(git diff --name-only "$before" HEAD -- .github/workflows | head -1)
+          if ! git push origin "HEAD:$branch"; then
+            {
+              echo "The merge of \`$UPSTREAM_REPO@$up_sha\` into \`$branch\` was clean, but the push was rejected."
+              if [ -n "$touches_workflows" ] && [ -z "${HAS_SYNC_TOKEN}" ]; then
+                echo
+                echo "Upstream changed files in \`.github/workflows\`, and GitHub does not let the built-in token push"
+                echo "those. Add a repository secret \`SYNC_TOKEN\` (fine-grained PAT, Contents and Workflows"
+                echo "read/write on this repository), then re-run the **Sync upstream** workflow."
+              fi
+            } > "$RUNNER_TEMP/problem.md"
+            cat "$RUNNER_TEMP/problem.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Synced $count commits from $UPSTREAM_REPO@$up_sha ($how)." | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' && 'yes' || '' }}
+
+      - name: Close the sync issue
+        if: success()
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" = true ] || exit 0
+          gh issue list --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" --state open --json number --jq '.[].number' |
+            while read -r n; do
+              gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Upstream sync succeeded in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+            done
+
+      - name: Report the failure
+        if: failure()
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="$RUNNER_TEMP/issue.md"
+          if [ -f "$RUNNER_TEMP/problem.md" ]; then cat "$RUNNER_TEMP/problem.md" > "$body"; else echo "The upstream sync failed." > "$body"; fi
+          printf '\nRun: %s\n' "$run_url" >> "$body"
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != true ]; then
+            echo "Issues are turned off in this repository; the failed run is the only report."
+            exit 0
+          fi
+          gh label create "$ISSUE_LABEL" --repo "$GITHUB_REPOSITORY" --color D93F0B \
+            --description "Automatic upstream sync needs attention" --force
+          n=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync needs attention" \
+              --label "$ISSUE_LABEL" --body-file "$body"
+          fi
